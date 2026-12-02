@@ -244,9 +244,39 @@ async function ok(response,expected=200){assert.equal(response.status,expected,a
  const follow=load(path.join(root,'app/api/followups/route.ts'));const nextAction={mrEmail:bob.email,customerId:duplicate.id,source:'manual-test',due:fieldDate,notes:'Discuss next order',status:'Open'};await ok(await follow.POST(request(nextAction)));const followed=await ok(await follow.GET(new Request('https://app.test/api/followups')));assert(followed.items.some(i=>i.customerId===duplicate.id&&i.due===fieldDate&&i.saved));identity=alice;await ok(await follow.POST(request(nextAction)),403);identity=bob;await ok(await follow.POST(request({...nextAction,status:'Done'})));
  // Close a completed month: block backdated creation, editing, stock and target changes; preserve approved snapshot.
  identity=owner;const periods=load(path.join(root,'app/api/periods/route.ts')),previousMonth=insights.shiftMonth(fieldDate.slice(0,7),-1),historicalDate=previousMonth+'-15';sql.prepare('UPDATE invoices SET date=? WHERE id=?').run(historicalDate,order.id);sql.prepare("UPDATE records SET data=json_set(data,'$.Date',?) WHERE json_extract(data,'$.\"Invoice ID\"')=?").run(historicalDate,order.id);
+ // Older clients stamped every master with a hidden Date, including headquarters.
+ const datedHQ=await post('Headquarters',{Name:'TIRUPUR HQ',Date:historicalDate,'District IDs':JSON.stringify([d1.id,d2.id])});
+ const datedRoute=await post('Routes',{Name:'HQ coverage test route',Date:historicalDate,District:'Tirupur',Headquarters:'TIRUPUR HQ'});
+ const datedExpense=await post('Expenses',{Date:historicalDate,Category:'Travel',Amount:'10',Status:'Approved'},{assignedTo:alice.email});
+ const datedAttendance=await post('Attendance',{Date:historicalDate,Action:'Check in',Time:'09:00'},{assignedTo:alice.email});
  await ok(await reports.POST(request({month:previousMonth,email:alice.email,target:1234})));
  let review=await ok(await periods.POST(request({action:'review',month:previousMonth})));await post('Products',{...productData,PTR:'170'},{id:product.id});await ok(await periods.POST(request({action:'close',month:previousMonth,hash:review.hash})),409);review=await ok(await periods.POST(request({action:'review',month:previousMonth})));await ok(await periods.POST(request({action:'close',month:previousMonth,hash:review.hash})));
  const archived=await ok(await reports.GET(reportURL(alice.email,previousMonth)));assert(archived.closed);assert.equal(archived.summary.target,123400);await ok(await reports.POST(request({month:previousMonth,email:alice.email,target:9999})),409);await ok(await commerce.POST(request({...invoice('primary',s1.id,[{productId:product.id,qty:1,scheme:'none'}]),date:historicalDate})),409);await ok(await commerce.PATCH(request({id:order.id,requestId:crypto.randomUUID(),revision:3,action:'status',status:'Cancelled',reason:'Cancellation test confirmed'},'PATCH')),409);
+ const savedRecord=id=>sql.prepare('SELECT * FROM records WHERE id=?').get(id);
+ const beforeHQ=savedRecord(datedHQ.id),beforeExpense=savedRecord(datedExpense.id),beforeAttendance=savedRecord(datedAttendance.id),beforeInvoice=sql.prepare('SELECT * FROM invoices WHERE id=?').get(order.id);
+ const coimbatore=await post('Districts',{Name:'COIMBATORE',State:'TAMILNADU',Date:fieldDate});
+ const hqCoverage={...JSON.parse(beforeHQ.data),'District IDs':JSON.stringify([d1.id,d2.id,coimbatore.id])};
+ await post('Headquarters',hqCoverage,{id:datedHQ.id});
+ assert.deepEqual(JSON.parse(JSON.parse(savedRecord(datedHQ.id).data)['District IDs']),[d1.id,d2.id,coimbatore.id]);
+ assert.equal(savedRecord(datedHQ.id).created,beforeHQ.created);assert.equal(JSON.parse(savedRecord(datedHQ.id).data).Date,historicalDate);
+ // An omitted legacy Date must not turn an ordinary master update into a history edit either.
+ await post('Routes',{Name:'HQ coverage test route',District:'Tirupur',Headquarters:'TIRUPUR HQ'},{id:datedRoute.id});
+ await post('Districts',{Name:'COIMBATORE',State:'Tamil Nadu'},{id:coimbatore.id});
+ const invalidCoverage=await ok(await records.POST(request({kind:'Headquarters',id:datedHQ.id,data:{...hqCoverage,'District IDs':JSON.stringify([coimbatore.id])}})),409);assert.match(invalidCoverage.error,/route still uses a district/);
+ const linkedHQ=await ok(await records.DELETE(request({id:datedHQ.id},'DELETE')),409);assert.match(linkedHQ.error,/master record is in use/);
+ const unusedHQ=await post('Headquarters',{Name:'Unused dated HQ',Date:historicalDate,'District IDs':JSON.stringify([coimbatore.id])});await ok(await records.DELETE(request({id:unusedHQ.id},'DELETE')));assert.equal(savedRecord(unusedHQ.id),undefined);
+ identity=alice;await ok(await records.POST(request({kind:'Headquarters',id:datedHQ.id,data:hqCoverage})),403);await ok(await records.DELETE(request({id:datedHQ.id},'DELETE')),403);identity=owner;
+ for(const record of [beforeExpense,beforeAttendance]){
+  await ok(await records.POST(request({kind:record.kind,id:record.id,data:{...JSON.parse(record.data),Date:fieldDate}})),409);
+  await ok(await records.DELETE(request({id:record.id},'DELETE')),409);
+  assert.deepEqual(savedRecord(record.id),record);
+ }
+ await ok(await records.POST(request({kind:'Headquarters',id:datedExpense.id,data:hqCoverage})),403);
+ await ok(await records.POST(request({kind:'Attendance',data:{Date:historicalDate,Action:'Check out',Time:'17:00'}})),409);
+ assert.deepEqual(sql.prepare('SELECT * FROM invoices WHERE id=?').get(order.id),beforeInvoice);
+ assert.equal(sql.prepare('SELECT closed FROM period_locks WHERE month=?').get(previousMonth).closed,1);
+ assert.deepEqual(await ok(await reports.GET(reportURL(alice.email,previousMonth))),archived);
+ console.log('PASS: legacy-dated HQ/district/route edits work after month closing, Coimbatore coverage saves, linked-master and MR restrictions remain, and closed attendance, expenses, sales and archived reports stay protected.');
  await post('Customers',{Name:'Protected doctor renamed',Route:'Perundurai','Mobile 1':'9780012345','Registration no':'REG-123'},{id:duplicate.id,assignedTo:alice.email});assert.deepEqual(await ok(await reports.GET(reportURL(alice.email,previousMonth))),archived);
  identity=alice;await ok(await periods.POST(request({action:'reopen',month:previousMonth,reason:'Fix month'})),403);const archivedMR=await ok(await reports.GET(reportURL(alice.email,previousMonth)));assert(!archivedMR.tables.find(t=>t.title==='Primary sales — linked agencies').columns.includes('PTS'));identity=owner;await ok(await periods.POST(request({action:'reopen',month:previousMonth,reason:'Reviewed correction requested'})));await ok(await reports.POST(request({month:previousMonth,email:alice.email,target:2000})));
  console.log('PASS: reservations/delivery/cancellation, saved-rate edits and explicit repricing approval, stale review protection, duplicate route grants, follow-up persistence, immutable month snapshots, close/reopen permissions and period write locks.');
