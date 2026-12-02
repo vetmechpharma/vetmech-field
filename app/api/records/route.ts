@@ -60,7 +60,10 @@ export async function POST(req:Request){try{
    b.data.Time=new Date().toLocaleTimeString('en-GB',{timeZone:'Asia/Kolkata'});
   }
  }
- const old=existing?JSON.parse(existing.data) as Record<string,string>:null;const dates=[b.data.Date,old?.Date,...(existing?.id.startsWith('monthly-target:')?[old?.Month]:[])].filter(Boolean) as string[];for(const d of dates)await assertOpen(d);
+ const old=existing?JSON.parse(existing.data) as Record<string,string>:null;
+ // Legacy master forms stored a hidden creation Date. It is not a transaction
+ // period: changing current territory/catalogue details must not reopen history.
+ const dates=masterKinds.includes(b.kind)?[]:[b.data.Date,old?.Date,...(existing?.id.startsWith('monthly-target:')?[old?.Month]:[])].filter(Boolean) as string[];for(const d of dates)await assertOpen(d);
  for(const k of numbers)if(b.data[k]!==undefined&&b.data[k]!==''&&(!Number.isFinite(Number(b.data[k]))||Number(b.data[k])<0))throw new HttpError(400,`${k} must be zero or greater.`);
 
  if(b.kind==='Customers'){
@@ -213,7 +216,7 @@ export async function DELETE(req:Request){try{
  const b=await readJSON(req) as {id?:string};if(typeof b.id!=='string')throw new HttpError(400,'Choose a record.');
  const existing=await db().prepare('SELECT * FROM records WHERE id = ?').bind(b.id).first<StoredRecord>();if(!existing)throw new HttpError(404,'Record not found.');const data=JSON.parse(existing.data);if([earningsKind,earningsHistoryKind].includes(existing.kind)||existing.id.startsWith('monthly-target:'))throw new HttpError(403,'Monthly plans and targets must be managed from Monthly targets; their history cannot be deleted individually.');if(existing.kind===customerGPSKind)throw new HttpError(403,'GPS capture history cannot be deleted individually.');if([programmeKind,calendarKind,holidayWorkKind].includes(existing.kind))throw new HttpError(403,'Manage monthly programmes and holidays from Tour plan.');if(existing.kind==='Tour plan')throw new HttpError(400,'Cancel the plan instead of deleting its history.');if(data['Invoice ID']||data['Ledger ID'])throw new HttpError(403,'Posted ledger records cannot be deleted individually.');
 
- if(data.Date)await assertOpen(data.Date);if(data.Month&&existing.id.startsWith('monthly-target:'))await assertOpen(data.Month);
+ const dates=masterKinds.includes(existing.kind)?[]:[data.Date,data.Month].filter(Boolean) as string[];for(const date of dates)await assertOpen(date);
  if(existing.kind==='Stockists'){
   const customers=await db().prepare("SELECT data FROM records WHERE kind = 'Customers'").all<{data:string}>();
   if(customers.results.some(r=>stockistIDs(JSON.parse(r.data)).includes(b.id!)))throw new HttpError(409,'This stockist is linked to a medical / clinic. Remove that link before deleting it.');
@@ -233,6 +236,6 @@ export async function DELETE(req:Request){try{
  if(existing.kind==='Samples'){
   const deleted=await db().prepare(`DELETE FROM records WHERE id = ? AND (${balanceSQL}) >= 0 AND NOT EXISTS(SELECT 1 FROM period_locks WHERE closed=1 AND month>=?) RETURNING id`).bind(b.id,existing.assigned_to,data.Product,b.id,String(data.Date||existing.created).slice(0,7)).first();
   if(!deleted)throw new HttpError(409,'This allotment has already been used. Removing it would make the MR’s sample balance negative.');
- }else await db().batch([...(data.Date?[periodGuard(data.Date)]:[]),...(data.Month?[periodGuard(data.Month)]:[]),db().prepare('DELETE FROM records WHERE id = ?').bind(b.id)]);
+ }else await db().batch([...dates.map(periodGuard),db().prepare('DELETE FROM records WHERE id = ?').bind(b.id)]);
  return json({ok:true});
 }catch(e){return failure(e)}}
